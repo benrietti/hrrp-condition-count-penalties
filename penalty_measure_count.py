@@ -128,19 +128,29 @@ def main(argv=None):
         ))
     table = pd.DataFrame(rows)
 
-    # Logistic model: penalty ~ condition count + overall performance + dual proportion.
-    X = df[["eligible_conditions", "mean_excess", "dual_proportion"]].dropna()
-    y = df.loc[X.index, "penalized"]
-    model = LogisticRegression(max_iter=2000).fit(StandardScaler().fit_transform(X), y)
-    sd = X.std()
-    coef = dict(zip(X.columns, model.coef_[0]))
-    boots = []
-    for _ in range(300):
-        i = rng.integers(0, len(X), len(X))
-        Xi, yi = X.iloc[i], y.iloc[i]
-        b = LogisticRegression(max_iter=2000).fit(StandardScaler().fit_transform(Xi), yi)
-        boots.append(np.exp(b.coef_[0][0] / Xi["eligible_conditions"].std()))
-    or_per_condition = float(np.exp(coef["eligible_conditions"] / sd["eligible_conditions"]))
+    def odds_ratio_per_condition(columns):
+        """Odds ratio per additional eligible condition with a 300-resample bootstrap CI."""
+        X = df[columns].dropna()
+        y = df.loc[X.index, "penalized"]
+        model = LogisticRegression(max_iter=3000).fit(StandardScaler().fit_transform(X), y)
+        point = float(np.exp(model.coef_[0][0] / X["eligible_conditions"].std()))
+        boots = []
+        for _ in range(300):
+            i = rng.integers(0, len(X), len(X))
+            Xi, yi = X.iloc[i], y.iloc[i]
+            b = LogisticRegression(max_iter=3000).fit(StandardScaler().fit_transform(Xi), yi)
+            boots.append(np.exp(b.coef_[0][0] / Xi["eligible_conditions"].std()))
+        return point, boots
+
+    # Main model: penalty ~ condition count + overall performance + dual proportion.
+    or_per_condition, boots = odds_ratio_per_condition(["eligible_conditions", "mean_excess", "dual_proportion"])
+    # Sensitivity: also adjust for hospital size (log total eligible discharges), which is
+    # strongly correlated with the number of eligible conditions.
+    eligible_n = pd.DataFrame({c: df[f"n_{c}"].where(df[f"n_{c}"] >= MIN_DISCHARGES) for c in CONDITIONS})
+    df["log_eligible_discharges"] = np.log(eligible_n.sum(axis=1))
+    size_corr = float(np.corrcoef(df["eligible_conditions"], df["log_eligible_discharges"])[0, 1])
+    or_size_adj, boots_size = odds_ratio_per_condition(
+        ["eligible_conditions", "mean_excess", "dual_proportion", "log_eligible_discharges"])
 
     summary = dict(
         hospitals=int(len(df)), penalized_share=float(df["penalized"].mean()),
@@ -153,6 +163,9 @@ def main(argv=None):
         model_note="Logistic regression of penalized on eligible condition count, mean excess "
                    "(ERR minus peer median, averaged over eligible conditions) and dual proportion; "
                    "odds ratio per one additional eligible condition, 300 bootstrap resamples.",
+        size_adjusted_odds_ratio=or_size_adj,
+        size_adjusted_odds_ratio_ci=[float(np.percentile(boots_size, 2.5)), float(np.percentile(boots_size, 97.5))],
+        condition_count_size_correlation=size_corr,
         reps=args.reps,
     )
     table.to_csv(args.output / "penalty_measure_count.csv", index=False)
@@ -175,6 +188,9 @@ def main(argv=None):
         f"(mean reduction {summary['avg_or_better_mean_reduction_pct']:.3f}% of base payments).", "",
         f"Odds ratio per additional eligible condition, holding overall performance and dual proportion fixed: "
         f"{or_per_condition:.2f} (95% CI {summary['odds_ratio_ci'][0]:.2f}–{summary['odds_ratio_ci'][1]:.2f}).", "",
+        f"Sensitivity, also adjusting for log total eligible discharges (correlation with condition count "
+        f"r = {size_corr:.2f}): {or_size_adj:.2f} (95% CI {summary['size_adjusted_odds_ratio_ci'][0]:.2f}–"
+        f"{summary['size_adjusted_odds_ratio_ci'][1]:.2f}).", "",
         "Percent penalized by number of eligible conditions (permutation null: "
         f"{args.reps:,} shuffles within condition and peer group):", "",
         view.to_markdown(index=False), "",
