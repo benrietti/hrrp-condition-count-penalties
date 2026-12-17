@@ -1,0 +1,8 @@
+__pycache__/
+results/
+*.csv
+*.xlsx
+*.zip
+*.txt
+!requirements.txt
+.DS_Store
